@@ -1,61 +1,89 @@
 import AppKit
 import Network
+import Observation
 import PitheadCore
+import os
 
 /// Keeps the message list in step with Mailpit. It waits for Mailpit's events instead of polling.
 @MainActor
-final class Inbox: ObservableObject {
-    enum State: Equatable { case connecting, online, offline(String) }
+@Observable
+final class Inbox {
+    enum State: Equatable {
+        case connecting
+        case online
+        case offline(reason: String)
+    }
 
-    static let shared = Inbox()
+    private(set) var state = State.connecting
+    private(set) var messages: [Message] = []
+    private(set) var unread = 0
+    private(set) var findings: [Message.ID: Finding] = [:]
 
-    @Published private(set) var state = State.connecting
-    @Published private(set) var messages: [Message] = []
-    @Published private(set) var unread = 0
-    @Published private(set) var findings: [String: Finding] = [:]
+    var isOffline: Bool {
+        if case .offline = state { true } else { false }
+    }
 
-    private var mailpit: Mailpit?
-    private var connection: Task<Void, Never>?
-    private var refresher: Task<Void, Never>?
-    private var stale = false
-    private var checked: Set<String> = []
-    private var newest: Date?
-    private let network = NWPathMonitor()
-    private var networkKnown = false
-    private var networkChange: Task<Void, Never>?
+    let preferences: Preferences
+    @ObservationIgnored private let password: () -> String
+    @ObservationIgnored private let announce: @MainActor ([MailAlert]) -> Void
 
-    var isOffline: Bool { if case .offline = state { true } else { false } }
+    @ObservationIgnored private var mailpit: Mailpit?
+    @ObservationIgnored private var connection: Task<Void, Never>?
+    @ObservationIgnored private var refresher: Task<Void, Never>?
+    @ObservationIgnored private var needsRefresh = false
+    @ObservationIgnored private var searched: Set<Message.ID> = []
+    @ObservationIgnored private var tracker = ArrivalTracker()
 
-    func start() {
+    /// - Parameters:
+    ///   - password: Asked for only when there is a username.
+    ///   - announce: Gets the alerts to show when mail arrives.
+    init(
+        preferences: Preferences, password: @escaping () -> String = Keychain.password,
+        announce: @escaping @MainActor ([MailAlert]) -> Void
+    ) {
+        self.preferences = preferences
+        self.password = password
+        self.announce = announce
+    }
+
+    // MARK: Connection
+
+    /// Connects, and connects again whenever the Mac wakes up or changes network. Runs until cancelled.
+    func run() async {
         reconnect()
-        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { _ in
-            Task { @MainActor in Inbox.shared.reconnect() }
-        }
-        network.pathUpdateHandler = { _ in
-            Task { @MainActor in Inbox.shared.networkChanged() }
-        }
-        network.start(queue: .main)
-    }
-
-    /// Network changes come in bursts, so wait for them to settle.
-    private func networkChanged() {
-        // The first report is the network as it already was.
-        guard networkKnown else { networkKnown = true; return }
-        networkChange?.cancel()
-        networkChange = Task {
-            try? await Task.sleep(for: .seconds(2))
-            if !Task.isCancelled { reconnect() }
+        await withDiscardingTaskGroup { group in
+            group.addTask { await self.reconnectAfterWaking() }
+            group.addTask { await self.reconnectOnNetworkChange() }
         }
     }
 
-    /// Reads the server settings again and starts over, forgetting the previous server's messages.
+    private func reconnectAfterWaking() async {
+        let wakes = NSWorkspace.shared.notificationCenter
+            .notifications(named: NSWorkspace.didWakeNotification).map { _ in }
+        for await _ in wakes { reconnect() }
+    }
+
+    private func reconnectOnNetworkChange() async {
+        var pending: Task<Void, Never>?
+        // The first path is the network as it already was.
+        for await _ in NWPathMonitor().dropFirst() {
+            // Changes come in bursts, so wait for them to settle.
+            pending?.cancel()
+            pending = Task {
+                guard (try? await Task.sleep(for: .seconds(2))) != nil else { return }
+                reconnect()
+            }
+        }
+    }
+
+    /// Starts over with the server in the settings, and forgets the messages of the previous one.
     func serverChanged() {
-        messages = []
-        findings = [:]
-        checked = []
-        unread = 0
-        newest = nil
         state = .connecting
+        messages = []
+        unread = 0
+        findings = [:]
+        searched = []
+        tracker = ArrivalTracker()
         reconnect()
     }
 
@@ -63,146 +91,179 @@ final class Inbox: ObservableObject {
         connection?.cancel()
         refresher?.cancel()
         refresher = nil
-        stale = false
+        needsRefresh = false
         connection = Task { await stayConnected() }
     }
 
     private func stayConnected() async {
-        let username = Settings.text(Settings.Key.username)
+        let mailpit: Mailpit
         do {
-            mailpit = try Mailpit(address: Settings.text(Settings.Key.server), username: username,
-                                  password: username.isEmpty ? "" : Keychain.password())
+            let username = preferences.username
+            mailpit = try Mailpit(
+                address: preferences.server, username: username, password: username.isEmpty ? "" : password())
         } catch {
-            state = .offline(error.localizedDescription)
+            state = .offline(reason: error.localizedDescription)
             return
         }
-        guard let mailpit else { return }
+        self.mailpit = mailpit
 
-        var delay = 2.0
+        var delay = Duration.seconds(2)
         while !Task.isCancelled {
-            let socket = mailpit.events()
-            let keepAlive = Task { await Self.keepAlive(socket) }
             do {
-                try await withTaskCancellationHandler {
-                    // Listen first, so nothing that arrives while the list loads is missed.
-                    socket.resume()
-                    try await refresh()
-                    try await Self.ping(socket)
-                    state = .online
-                    delay = 2
-                    while true {
-                        _ = try await socket.receive()
-                        refreshSoon()
-                    }
-                } onCancel: {
-                    socket.cancel(with: .goingAway, reason: nil)
-                }
+                try await listen(to: mailpit) { delay = .seconds(2) }
             } catch {
-                if !Task.isCancelled { state = .offline(Self.explain(error)) }
+                guard !Task.isCancelled else { return }
+                state = .offline(reason: Self.reason(for: error))
             }
-            keepAlive.cancel()
-            socket.cancel()
-            guard !Task.isCancelled else { return }
-            try? await Task.sleep(for: .seconds(delay))
-            delay = min(delay * 2, 60)
+            try? await Task.sleep(for: delay)
+            delay = min(delay * 2, .seconds(60))
         }
     }
 
-    /// Socket errors read like "The operation couldn’t be completed. Socket is not connected".
-    private static func explain(_ error: Error) -> String {
-        (error as NSError).domain == NSPOSIXErrorDomain ? "The connection closed." : error.localizedDescription
-    }
-
-    /// A dropped network leaves the socket looking open, so check it now and then.
-    private static func keepAlive(_ socket: URLSessionWebSocketTask) async {
-        while !Task.isCancelled {
-            try? await Task.sleep(for: .seconds(45), tolerance: .seconds(15))
-            guard !Task.isCancelled else { return }
-            do { try await ping(socket) } catch { socket.cancel(); return }
-        }
-    }
-
-    private static func ping(_ socket: URLSessionWebSocketTask) async throws {
-        let timeout = Task {
-            try await Task.sleep(for: .seconds(10))
+    /// Refreshes on every event from Mailpit, until the connection fails.
+    private func listen(to mailpit: Mailpit, onConnect: () -> Void) async throws {
+        let socket = mailpit.events()
+        let heartbeat = Task { await socket.keepAlive() }
+        defer {
+            heartbeat.cancel()
             socket.cancel()
         }
-        defer { timeout.cancel() }
-        try await withCheckedThrowingContinuation { (done: CheckedContinuation<Void, Error>) in
-            var answered = false
-            let lock = NSLock()
-            socket.sendPing { error in
-                // URLSession can call this twice when the socket closes.
-                let first = lock.withLock { defer { answered = true }; return !answered }
-                guard first else { return }
-                if let error { done.resume(throwing: error) } else { done.resume() }
+        try await withTaskCancellationHandler {
+            // Listen first, so that nothing that arrives while the list loads is missed.
+            socket.resume()
+            try await refresh()
+            try await socket.ping()
+            state = .online
+            onConnect()
+            while true {
+                _ = try await socket.receive()
+                scheduleRefresh()
             }
+        } onCancel: {
+            socket.cancel()
         }
     }
 
-    /// One arrival causes several events. Collect them into one refresh.
-    private func refreshSoon() {
-        stale = true
+    private static func reason(for error: any Error) -> String {
+        // A socket's own errors read like "The operation couldn’t be completed. Socket is not connected".
+        error is POSIXError || (error as NSError).domain == NSPOSIXErrorDomain
+            ? "The connection closed." : error.localizedDescription
+    }
+
+    // MARK: Messages
+
+    /// Refreshes soon. One arrival causes several events, and they share a refresh.
+    private func scheduleRefresh() {
+        needsRefresh = true
         guard refresher == nil else { return }
         refresher = Task {
-            while stale, !Task.isCancelled {
-                try? await Task.sleep(for: .milliseconds(300))
-                guard !Task.isCancelled else { return }
-                stale = false
+            while needsRefresh {
+                guard (try? await Task.sleep(for: .milliseconds(300))) != nil else { return }
+                needsRefresh = false
                 try? await refresh()
+                guard !Task.isCancelled else { return }
             }
-            if !Task.isCancelled { refresher = nil }
+            refresher = nil
         }
     }
 
     private func refresh() async throws {
         guard let mailpit else { return }
-        let listing = try await mailpit.list(limit: Settings.limit)
+        let listing = try await mailpit.messages(limit: preferences.limit)
         try Task.checkCancellation()
+
+        // Setting these redraws the views, even when nothing changed.
         if messages != listing.messages { messages = listing.messages }
         if unread != listing.unread { unread = listing.unread }
 
+        let arrivals = tracker.arrivals(in: listing.messages)
+        await findCodesAndLinks(in: listing.messages, using: mailpit)
+        guard preferences.notifies, !arrivals.isEmpty else { return }
+        announce(MailAlert.alerts(for: arrivals, findings: findings, inboxes: preferences.inboxes))
+    }
+
+    private func findCodesAndLinks(in messages: [Message], using mailpit: Mailpit) async {
         let ids = Set(messages.map(\.id))
-        checked.formIntersection(ids)
-        if findings.keys.contains(where: { !ids.contains($0) }) { findings = findings.filter { ids.contains($0.key) } }
+        searched.formIntersection(ids)
+        if !ids.isSuperset(of: findings.keys) { findings = findings.filter { ids.contains($0.key) } }
 
-        let arrived = newest.map { last in listing.messages.filter { $0.created > last && !$0.read } } ?? []
-        newest = max(listing.messages.map(\.created).max() ?? .distantPast, newest ?? .distantPast)
-
-        for message in listing.messages where !checked.contains(message.id) && message.size < 2_000_000 {
-            guard let source = try? await mailpit.source(message.id) else { continue }
-            let subject = message.subject
-            let finding = await Task.detached { Finding.find(subject: subject, content: Content(source: source)) }.value
-            // The arrivals still need their notifications if a reconnect cancelled this.
-            if Task.isCancelled { break }
-            checked.insert(message.id)
+        // A bigger message is mostly attachments, and not worth downloading for a code.
+        for message in messages where !searched.contains(message.id) && message.size < 2_000_000 {
+            guard let source = try? await mailpit.source(of: message.id) else { continue }
+            let finding = await Self.finding(in: source, subject: message.subject)
+            guard !Task.isCancelled else { return }
+            searched.insert(message.id)
             if let finding { findings[message.id] = finding }
         }
-        Notifier.shared.announce(arrived, findings: findings)
+    }
+
+    /// Runs off the main actor, because a large message takes a while to read.
+    private nonisolated static func finding(in source: Data, subject: String) async -> Finding? {
+        Finding(subject: subject, body: MessageBody(source: source))
     }
 
     // MARK: Actions
 
-    func open(_ id: String? = nil) {
-        let web = Settings.text(Settings.Key.web)
-        guard var url = try? Mailpit.url(web.isEmpty ? Settings.text(Settings.Key.server) : web) else { return }
-        if let id { url.append(path: "view/\(id)") }
+    /// Opens a message, or Mailpit's front page, in the browser.
+    func open(_ id: Message.ID? = nil) {
+        guard let url = preferences.webURL(for: id) else { return }
         NSWorkspace.shared.open(url)
     }
 
-    func copy(_ value: String, from id: String) {
+    func copy(_ value: String, from id: Message.ID) {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(value, forType: .string)
-        if Settings.flag(Settings.Key.readOnCopy) { act { try await $0.markRead([id]) } }
+        guard preferences.readsOnCopy else { return }
+        update { try await $0.markAsRead([id]) }
     }
 
-    func markAllRead() { act { try await $0.markAllRead() } }
+    func markAllAsRead() {
+        update { try await $0.markAllAsRead() }
+    }
 
-    private func act(_ change: @escaping (Mailpit) async throws -> Void) {
+    private func update(_ change: @escaping @Sendable (Mailpit) async throws -> Void) {
         guard let mailpit else { return }
         Task {
-            do { try await change(mailpit) } catch { NSSound.beep() }
-            refreshSoon()
+            do {
+                try await change(mailpit)
+            } catch {
+                NSSound.beep()
+            }
+            scheduleRefresh()
+        }
+    }
+}
+
+extension URLSessionWebSocketTask {
+    /// Checks the connection now and then, because a dropped network leaves the socket looking open.
+    fileprivate func keepAlive() async {
+        while (try? await Task.sleep(for: .seconds(45), tolerance: .seconds(15))) != nil {
+            guard (try? await ping()) != nil else { return cancel() }
+        }
+    }
+
+    /// Waits for the server's answer, and closes the socket if none comes in 10 seconds.
+    fileprivate func ping() async throws {
+        let timeout = Task {
+            try await Task.sleep(for: .seconds(10))
+            cancel()
+        }
+        defer { timeout.cancel() }
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
+            let hasResumed = OSAllocatedUnfairLock(initialState: false)
+            sendPing { error in
+                // URLSession can call this twice when the socket closes, and a continuation resumes once.
+                let isRepeat = hasResumed.withLock { hasResumed in
+                    defer { hasResumed = true }
+                    return hasResumed
+                }
+                guard !isRepeat else { return }
+                if let error {
+                    continuation.resume(throwing: error)
+                } else {
+                    continuation.resume()
+                }
+            }
         }
     }
 }

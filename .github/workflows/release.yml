@@ -1,0 +1,27 @@
+name: release
+
+# A pushed tag such as v1.2.3 becomes a GitHub release with a disk image once CI passes on it.
+on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+"]
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+
+  release:
+    needs: ci
+    runs-on: macos-15
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - run: make dmg VERSION="${GITHUB_REF_NAME#v}" ARCHS="arm64 x86_64"
+      - run: cd build && shasum -a 256 Pithead-*.dmg > checksums.txt
+      - run: gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes build/Pithead-*.dmg build/checksums.txt
+        env:
+          GH_TOKEN: ${{ github.token }}

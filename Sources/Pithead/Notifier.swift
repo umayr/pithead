@@ -1,78 +1,115 @@
 import PitheadCore
 import UserNotifications
 
+/// Shows notifications and passes on what the user does with them.
 @MainActor
-final class Notifier: NSObject, UNUserNotificationCenterDelegate {
-    static let shared = Notifier()
+final class Notifier: NSObject {
+    enum Response: Equatable {
+        case open(Message.ID?)
+        case copy(String, from: Message.ID)
+    }
+
+    var onResponse: (Response) -> Void = { _ in }
+
+    private enum Identifier {
+        static let open = "open"
+        static let copy = "copy"
+        static let code = "code"
+        static let link = "link"
+        static let summary = "summary"
+        static let messageID = "id"
+        static let value = "copy"
+    }
+
+    private let preferences: Preferences
+
+    init(preferences: Preferences) {
+        self.preferences = preferences
+    }
 
     func start() {
         let center = UNUserNotificationCenter.current()
         center.delegate = self
-        let open = UNNotificationAction(identifier: "open", title: "Open")
-        let categories = [("code", "Copy Code"), ("link", "Copy Link")].map { id, title in
-            UNNotificationCategory(identifier: id, actions: [UNNotificationAction(identifier: "copy", title: title), open],
-                                   intentIdentifiers: [])
-        }
-        center.setNotificationCategories(Set(categories))
-        if Settings.flag(Settings.Key.notify) { requestPermission() }
+        center.setNotificationCategories([
+            Self.category(Identifier.code, copyTitle: "Copy Code"),
+            Self.category(Identifier.link, copyTitle: "Copy Link"),
+        ])
+        if preferences.notifies { requestPermission() }
     }
 
     func requestPermission() {
-        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
+        Task {
+            try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound])
+        }
     }
 
-    func announce(_ arrived: [Message], findings: [String: Finding]) {
-        guard Settings.flag(Settings.Key.notify) else { return }
-        let inboxes = Settings.inboxes
-        let wanted = inboxes.isEmpty ? arrived : arrived.filter { message in
-            inboxes.contains(message.inbox.lowercased()) || message.tags.contains { inboxes.contains($0.lowercased()) }
+    func post(_ alerts: [MailAlert]) {
+        for alert in alerts {
+            let content = Self.content(for: alert)
+            if preferences.playsSound { content.sound = .default }
+            let id = alert.messageID ?? Identifier.summary
+            UNUserNotificationCenter.current()
+                .add(UNNotificationRequest(identifier: id, content: content, trigger: nil))
         }
-        guard !wanted.isEmpty else { return }
+    }
 
-        // After a night asleep there can be many. One notification is enough then.
-        if wanted.count > 3 {
-            let content = UNMutableNotificationContent()
-            content.title = "\(wanted.count) new messages"
-            content.body = Set(wanted.map(\.sender)).sorted().prefix(4).joined(separator: ", ")
-            post(content, id: "summary")
-            return
-        }
-        for message in wanted.reversed() {
-            let content = UNMutableNotificationContent()
-            content.title = message.sender
-            content.subtitle = message.title
-            content.threadIdentifier = message.inbox
-            content.userInfo = ["id": message.id]
-            var lines = [message.inbox]
-            if let finding = findings[message.id] {
-                content.userInfo["copy"] = finding.value
+    static func content(for alert: MailAlert) -> UNMutableNotificationContent {
+        let content = UNMutableNotificationContent()
+        content.title = alert.title
+        content.subtitle = alert.subtitle
+        content.body = alert.body
+        content.threadIdentifier = alert.inbox
+        if let id = alert.messageID { content.userInfo[Identifier.messageID] = id }
+        if let finding = alert.finding {
+            content.userInfo[Identifier.value] = finding.value
+            content.categoryIdentifier =
                 switch finding {
-                case .code(let code): content.categoryIdentifier = "code"; lines.insert("Code: \(code)", at: 0)
-                case .link(let url): content.categoryIdentifier = "link"; lines.insert("Link: \(url.host ?? "")", at: 0)
+                case .code: Identifier.code
+                case .link: Identifier.link
                 }
-            }
-            content.body = lines.filter { !$0.isEmpty }.joined(separator: "\n")
-            post(content, id: message.id)
+        }
+        return content
+    }
+
+    /// What a click on a notification or one of its buttons asks for.
+    nonisolated static func response(to action: String, userInfo: [AnyHashable: Any]) -> Response? {
+        let id = userInfo[Identifier.messageID] as? String
+        switch action {
+        case UNNotificationDefaultActionIdentifier, Identifier.open:
+            return .open(id)
+        case Identifier.copy:
+            guard let id, let value = userInfo[Identifier.value] as? String else { return nil }
+            return .copy(value, from: id)
+        default:
+            return nil
         }
     }
 
-    private func post(_ content: UNMutableNotificationContent, id: String) {
-        if Settings.flag(Settings.Key.sound) { content.sound = .default }
-        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: id, content: content, trigger: nil))
+    private static func category(_ identifier: String, copyTitle: String) -> UNNotificationCategory {
+        let actions = [
+            UNNotificationAction(identifier: Identifier.copy, title: copyTitle),
+            UNNotificationAction(identifier: Identifier.open, title: "Open"),
+        ]
+        return UNNotificationCategory(identifier: identifier, actions: actions, intentIdentifiers: [])
+    }
+}
+
+extension Notifier: UNUserNotificationCenterDelegate {
+    nonisolated func userNotificationCenter(
+        _ center: UNUserNotificationCenter, willPresent notification: UNNotification,
+        withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
+    ) {
+        completionHandler([.banner, .list, .sound])
     }
 
-    nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification)
-        async -> UNNotificationPresentationOptions { [.banner, .list, .sound] }
-
-    nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse) async {
-        let info = response.notification.request.content.userInfo
-        let id = info["id"] as? String, copy = info["copy"] as? String, action = response.actionIdentifier
-        await MainActor.run {
-            if action == "copy", let id, let copy {
-                Inbox.shared.copy(copy, from: id)
-            } else if action != UNNotificationDismissActionIdentifier {
-                Inbox.shared.open(id)
-            }
+    nonisolated func userNotificationCenter(
+        _ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
+        withCompletionHandler completionHandler: @escaping () -> Void
+    ) {
+        let userInfo = response.notification.request.content.userInfo
+        if let response = Self.response(to: response.actionIdentifier, userInfo: userInfo) {
+            Task { @MainActor in onResponse(response) }
         }
+        completionHandler()
     }
 }

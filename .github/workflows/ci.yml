@@ -1,0 +1,42 @@
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_call: # By release.
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  lint:
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - run: make lint
+
+  test:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - run: brew install mailpit
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: 1
+      - run: make test MAILPIT="$(brew --prefix)/bin/mailpit"
+
+  # That a release can be built, before there's a tag.
+  dmg:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - run: make dmg ARCHS="arm64 x86_64"
+      - run: codesign --verify --strict build/Pithead.app
+      - run: lipo build/Pithead.app/Contents/MacOS/Pithead -verify_arch arm64 x86_64

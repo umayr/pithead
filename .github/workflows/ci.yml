@@ -14,29 +14,18 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  lint:
+  # One job, because GitHub is often short of Mac runners and each job waits for its own.
+  check:
     runs-on: macos-15
-    timeout-minutes: 10
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
       - run: make lint
-
-  test:
-    runs-on: macos-15
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v7
       - run: brew install mailpit
         env:
           HOMEBREW_NO_AUTO_UPDATE: 1
       - run: make test MAILPIT="$(brew --prefix)/bin/mailpit"
-
-  # That a release can be built, before there's a tag.
-  dmg:
-    runs-on: macos-15
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v7
+      # That a release can be built, before there's a tag.
       - run: make dmg ARCHS="arm64 x86_64"
       - run: codesign --verify --strict build/Pithead.app
       - run: lipo build/Pithead.app/Contents/MacOS/Pithead -verify_arch arm64 x86_64

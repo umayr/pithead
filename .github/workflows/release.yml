@@ -12,16 +12,20 @@ jobs:
   ci:
     uses: ./.github/workflows/ci.yml
 
+  # On Linux, because GitHub is often short of Mac runners. CI has already built the disk image.
   release:
     needs: ci
-    runs-on: macos-15
-    timeout-minutes: 20
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v7
-      - run: make dmg VERSION="${GITHUB_REF_NAME#v}" ARCHS="arm64 x86_64"
-      - run: cd build && shasum -a 256 Pithead-*.dmg > checksums.txt
-      - run: gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes build/Pithead-*.dmg build/checksums.txt
+      - uses: actions/download-artifact@v8
+        with:
+          name: dmg
+      - run: test -f "Pithead-${GITHUB_REF_NAME#v}.dmg"
+      - run: sha256sum Pithead-*.dmg > checksums.txt
+      - run: gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes Pithead-*.dmg checksums.txt
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}

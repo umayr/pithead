@@ -25,7 +25,15 @@ jobs:
         env:
           HOMEBREW_NO_AUTO_UPDATE: 1
       - run: make test MAILPIT="$(brew --prefix)/bin/mailpit"
-      # That a release can be built, before there's a tag.
-      - run: make dmg ARCHS="arm64 x86_64"
+      # On a tag, this is the disk image that release publishes.
+      - run: make dmg VERSION="${VERSION#v}" ARCHS="arm64 x86_64"
+        env:
+          VERSION: ${{ github.ref_type == 'tag' && github.ref_name || 'v0.0.0' }}
       - run: codesign --verify --strict build/Pithead.app
       - run: lipo build/Pithead.app/Contents/MacOS/Pithead -verify_arch arm64 x86_64
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dmg
+          path: build/Pithead-*.dmg
+          if-no-files-found: error
+          retention-days: 7

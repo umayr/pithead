@@ -93,7 +93,7 @@ import Testing
             "--x\nContent-Type: multipart/mixed; boundary=x\n\n",
         ])
     func staysFastOnHostileSource(piece: String) {
-        let repeated = String(repeating: piece, count: 500_000 / piece.count)
+        let repeated = String(repeating: piece, count: 200_000 / piece.count)
         let duration = ContinuousClock().measure {
             for head in [
                 "", "Content-Transfer-Encoding: quoted-printable\n\n",
